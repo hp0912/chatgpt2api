@@ -339,7 +339,13 @@ class AccountService:
             or self._parse_time(account.get("created_at"))
         )
 
+    @staticmethod
+    def _is_cpa_managed(account: dict) -> bool:
+        return bool(account.get("cpa_pool_id") or account.get("cpa_file_name"))
+
     def _refresh_token_keepalive_due_at(self, account: dict, now: datetime) -> datetime | None:
+        if self._is_cpa_managed(account):
+            return None
         if not str(account.get("refresh_token") or "").strip():
             return None
         if account.get("status") == "禁用":
@@ -387,7 +393,7 @@ class AccountService:
         finally:
             session.close()
 
-    def _apply_refreshed_tokens(self, old_access_token: str, token_data: dict, event: str) -> str:
+    def _apply_refreshed_tokens(self, old_access_token: str, token_data: dict, event: str, *, cpa_sync: bool = False) -> str:
         now = datetime.now(timezone.utc).isoformat()
         with self._image_slot_condition:
             old_token = self._resolve_access_token_locked(old_access_token)
@@ -404,7 +410,7 @@ class AccountService:
                 next_item["refresh_token"] = str(token_data.get("refresh_token") or "").strip()
             if token_data.get("id_token"):
                 next_item["id_token"] = str(token_data.get("id_token") or "").strip()
-            next_item["last_token_refresh_at"] = now
+            next_item["last_cpa_sync_at" if cpa_sync else "last_token_refresh_at"] = now
             next_item["last_token_refresh_error"] = None
             next_item["last_token_refresh_error_at"] = None
             next_item["invalid_count"] = 0
@@ -429,10 +435,36 @@ class AccountService:
 
         log_service.add(
             LOG_TYPE_ACCOUNT,
-            "refresh_token 已刷新 access_token",
+            "已同步 CPA 认证凭证" if cpa_sync else "refresh_token 已刷新 access_token",
             {"source": event, "token": anonymize_token(new_token), "rotated": rotated},
         )
         return new_token
+
+    def _sync_cpa_tokens(self, access_token: str, account: dict, *, force: bool, event: str) -> str:
+        from services.cpa_service import cpa_config, fetch_remote_account
+
+        last_sync = self._parse_time(account.get("last_cpa_sync_at"))
+        interval = max(1, config.refresh_account_interval_minute) * 60
+        if not force:
+            if self._recent_token_refresh_error(account):
+                return access_token
+            if last_sync and (datetime.now(timezone.utc) - last_sync).total_seconds() < interval:
+                return access_token
+        try:
+            pool_id = str(account.get("cpa_pool_id") or "").strip()
+            file_name = str(account.get("cpa_file_name") or "").strip()
+            if not pool_id or not file_name:
+                raise RuntimeError("CPA source is incomplete; reimport the account")
+            pool = cpa_config.get_pool(pool_id)
+            if pool is None:
+                raise RuntimeError("CPA source pool no longer exists")
+            credentials, error = fetch_remote_account(pool, file_name)
+            if credentials is None:
+                raise RuntimeError(error or "CPA credential download failed")
+        except Exception as exc:
+            self._record_token_refresh_error(access_token, event, f"CPA sync failed: {exc}")
+            return access_token
+        return self._apply_refreshed_tokens(access_token, credentials, event, cpa_sync=True)
 
     def refresh_access_token(self, access_token: str, *, force: bool = False, event: str = "refresh_access_token") -> str:
         if not access_token:
@@ -442,6 +474,8 @@ class AccountService:
             if not account:
                 return access_token
             active_token = str(account.get("access_token") or resolved_token or access_token)
+            if self._is_cpa_managed(account):
+                return self._sync_cpa_tokens(active_token, account, force=force, event=event)
             if not self._token_needs_refresh(active_token, force=force):
                 return active_token
             refresh_token = str(account.get("refresh_token") or "").strip()
@@ -833,12 +867,20 @@ class AccountService:
         finally:
             session.close()
 
+    def list_cpa_tokens(self) -> list[str]:
+        with self._lock:
+            return [
+                token for token, account in self._accounts.items()
+                if self._is_cpa_managed(account) and account.get("status") != "禁用"
+            ]
+
     def list_expiring_access_tokens(self) -> list[str]:
         with self._lock:
             return [
                 token
                 for account in self._accounts.values()
-                if str(account.get("refresh_token") or "").strip()
+                if not self._is_cpa_managed(account)
+                and str(account.get("refresh_token") or "").strip()
                 and (token := str(account.get("access_token") or "").strip())
                 and self._token_needs_refresh(token)
             ]
@@ -1050,7 +1092,7 @@ class AccountService:
             self._save_accounts()
 
     def remove_invalid_token(self, access_token: str, event: str, quiet: bool = False) -> bool:
-        if not config.auto_remove_invalid_accounts:
+        if self._is_cpa_managed(self.get_account(access_token) or {}) or not config.auto_remove_invalid_accounts:
             self.update_account(access_token, {"status": "异常", "quota": 0}, quiet=quiet)
             return False
         removed = bool(self.delete_accounts([access_token])["removed"])
@@ -1158,11 +1200,24 @@ class AccountService:
         if not deduped:
             return {"added": 0, "skipped": 0, "items": self.list_accounts()}
 
-        with self._lock:
+        with self._token_refresh_lock, self._image_slot_condition:
             added = 0
             skipped = 0
             for access_token, payload in deduped.items():
                 current = self._accounts.get(access_token)
+                if payload.get("cpa_pool_id") and payload.get("cpa_file_name"):
+                    for old_token, previous in list(self._accounts.items()):
+                        if old_token == access_token:
+                            continue
+                        if (previous.get("cpa_pool_id"), previous.get("cpa_file_name")) != (
+                            payload["cpa_pool_id"], payload["cpa_file_name"],
+                        ):
+                            continue
+                        current = {**previous, **(current or {})}
+                        self._accounts.pop(old_token)
+                        self._token_aliases[old_token] = access_token
+                        inflight = self._image_inflight.pop(old_token, 0)
+                        self._image_inflight[access_token] = self._image_inflight.get(access_token, 0) + inflight
                 if current is None:
                     added += 1
                     self._cumulative_total += 1
@@ -1184,6 +1239,7 @@ class AccountService:
                 if account is not None:
                     self._accounts[access_token] = account
             self._save_accounts()
+            self._image_slot_condition.notify_all()
             items = [dict(item) for item in self._accounts.values()]
             log_service.add(LOG_TYPE_ACCOUNT, f"新增 {added} 个账号，跳过 {skipped} 个",
                             {"added": added, "skipped": skipped})
@@ -1546,7 +1602,7 @@ class AccountService:
                     continue
                 email = str(account.get("email") or "").strip()
                 password = str(account.get("password") or "").strip()
-                if not email or not password:
+                if self._is_cpa_managed(account) or not email or not password:
                     continue
                 t = Thread(
                     target=self._password_re_login_thread,
@@ -1598,10 +1654,11 @@ class AccountService:
 
             email = str(account.get("email") or "").strip()
             password = str(account.get("password") or "").strip()
-            if not email or not password:
+            if self._is_cpa_managed(account) or not email or not password:
                 skipped += 1
                 if progress_id:
-                    self.update_relogin_progress(progress_id, token, "跳过", "无邮箱密码")
+                    reason = "由 CPA 管理认证凭证" if self._is_cpa_managed(account) else "无邮箱密码"
+                    self.update_relogin_progress(progress_id, token, "跳过", reason)
                 continue
 
             # 在新线程中执行密码重新登录
