@@ -27,13 +27,17 @@ func (h *CatalogHandler) list(c *gin.Context) {
 		writeError(c, http.StatusBadGateway, err)
 		return
 	}
+	c.JSON(http.StatusOK, gin.H{"object": "list", "data": catalogModelData(ids, h.config.ImageModelName)})
+}
+
+func catalogModelData(ids []string, configuredImageModel string) []gin.H {
 	data := make([]gin.H, 0, len(ids))
 	for _, id := range ids {
 		item := gin.H{"id": id, "object": "model", "created": 0, "owned_by": "chatgpt2api", "permission": []any{}, "root": id, "parent": nil}
-		if id == h.config.ImageModelName {
+		if service.IsImageModel(id, configuredImageModel) {
 			item["type"] = "image"
 		}
 		data = append(data, item)
 	}
-	c.JSON(http.StatusOK, gin.H{"object": "list", "data": data})
+	return data
 }

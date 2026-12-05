@@ -403,8 +403,7 @@ func (s *AIService) Images(ctx context.Context, request ImageRequest, callLog *C
 }
 
 func (s *AIService) IsImageModel(model string) bool {
-	_, ok := parseImageModel(model, s.config.ImageModelName)
-	return ok
+	return IsImageModel(model, s.config.ImageModelName)
 }
 
 func newImageError(err error) *ImageError {

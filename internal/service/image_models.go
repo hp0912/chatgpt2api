@@ -13,6 +13,12 @@ var imagePaidPlans = []string{"plus", "team", "pro"}
 
 type imageModelSpec struct{ base, route, plan string }
 
+// IsImageModel reports whether model is a supported image model or the configured public alias.
+func IsImageModel(model, configured string) bool {
+	_, ok := parseImageModel(model, configured)
+	return ok
+}
+
 func parseImageModel(model, configured string) (imageModelSpec, bool) {
 	// The configured public alias keeps upstream's API-key route selection.
 	if model != "" && model == configured {
